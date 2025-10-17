@@ -1,0 +1,161 @@
+---
+title: "Spark (NYC Taxi Dataset)"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+# Descripción del caso práctico
+
+Manipular grandes cantidades de datos (Big Data) requiere de herramientas especializadas. En este caso práctico, utilizaremos **Spark** como *backend* para trabajar con un gran conjunto de datos: los registros de viajes en taxi de la ciudad de Nueva York correspondientes el mes de agosto de 2025.
+
+Los datos en cuestión pueden descargarse libremente del siguiente enlace: https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page
+
+Dataset descargado de: <https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page>
+
+# Desarrollo
+
+Es necesario realizar los siguientes pasos:
+
+1.  Tener Java instalado (JDK 17 recomendado) y ajustar las variables de entorno `JAVA_HOME` y `PATH`.
+2.  Instalar y cargar el paquete `sparklyr`.
+3.  Instalar Spark localmente (si no está instalado).
+4.  Conectarse a un clúster Spark (en este caso, local).
+5.  Rezar tres padrenuestros y dos avemarías.
+
+## Configurar Java y Sparklyr
+
+```{r}
+# Ruta al JDK que quieres usar
+Sys.setenv(JAVA_HOME = "/opt/homebrew/opt/openjdk@17")  
+
+# Incluir binarios de Java en PATH (opcional, pero a veces necesario)
+Sys.setenv(PATH = paste(Sys.getenv("JAVA_HOME"), "bin", sep = .Platform$path.sep, Sys.getenv("PATH")))
+```
+
+## Conectando con el clúster
+
+Para poder trabajar con Spark es necesario conectar con el nodo maestro (master) del clúster. De este modo, se crea un objeto que permitirá la comunicación con dicho nodo, indicándole órdenes y recibiendo los resultados correspondientes.
+
+```{r}
+library(sparklyr)
+library(dplyr)
+
+spark_install(version = "4.0.1")  # Instalar Spark localmente si no está instalado
+
+# Conectar a un clúster Spark
+sc <- spark_connect(
+  "local[*]",
+  app_name = "NYC_Taxi_Demo_Remoto"
+)
+
+```
+
+## Carga de datos en Spark
+
+En primer lugar es necesario disponer de los datos en el entorno local.
+En este caso, descargaremos el fichero Parquet correspondiente a los viajes en 
+taxi de agosto de 2025.
+
+```{r}
+# Descarga el dataset, si no está descargado
+if (!file.exists("data/yellow_tripdata_2025-08.parquet")) {
+  download.file(
+    "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2025-08.parquet",
+    destfile = "data/yellow_tripdata_2025-08.parquet"
+  )
+}
+```
+
+Los datos pueden cargarse en los *workers* del clúster Spark de muchas maneras. Formatos de datos reconocidos son HDFS (Hadoop), CSV o Parquet.
+
+Es importante indicar la ruta correcta a la ubicación de los datos, que deben ser accesibles desde los nodos del clúster. En este ejemplo, toda la infraestructura se ejecuta en un entorno local, por lo que basta con indicar el nombre del fichero.
+
+```{r}
+df <- spark_read_parquet(
+  sc, 
+  name = "taxi_df", 
+  path = "data/yellow_tripdata_2025-08.parquet"
+  )
+```
+
+```{r}
+# Mostrar esquema
+sdf_schema(df)
+```
+
+```{r}
+# Contar registros
+df %>% summarise(n = n()) %>% collect()
+```
+
+## Manipulación y transformación de datos
+
+Una vez que los datos han sido cargados en la memoria RAM de los *workers*, podemos ya trabajar con ellos.
+
+Los datos pueden manipularse de diversas formas, generando nuevos sets de datos derivados de los que se cargaron al inicio, obteniendo resultados agregados o descartando datos que no resulten útiles o interesantes.
+
+Es importante mantener los conjuntos de datos limpios, para evitar sesgos o problemas en su posterior procesamiento. Si los datos van a ser utilizados para entrenar un algoritmo, ofrecerle a éste un conjunto de datos limpio hará que el rendimiento de dicho algoritmo sea mejor.
+
+### Añadiendo una nueva característica
+
+```{r}
+# Supongamos que df es tu Spark DataFrame ya cargado
+df2 <- df %>%
+  mutate(
+    duration_min = (unix_timestamp(tpep_dropoff_datetime) - unix_timestamp(tpep_pickup_datetime)) / 60
+  )
+```
+
+
+```{r}
+# Mostrar las 10 ubicaciones de recogida con mayor duración media de viaje
+df2 %>%
+  filter(duration_min > 0) %>%
+  group_by(PULocationID) %>%
+  summarise(
+    avg_duration = mean(duration_min, na.rm = TRUE),
+  ) %>%
+  head(10) %>%
+  arrange(desc(avg_duration)) %>%
+  collect()
+```
+
+
+### Combinando datos de diferentes orígenes
+
+Otra posibilidad es añadir nuevos conjuntos de datos y combinarlos con los existentes, en base a alguna característica que tengan en común.
+
+Por ejemplo, utilizar los datos descriptivos de las zonas con los datos de los viajes que ya tenemos aporta legibilidad al resultado, facilitando la interpretación de los mismos.
+
+
+```{r}
+zones <- spark_read_csv(
+  sc,
+  name = "zones",
+  path = "data/taxi_zone_lookup.csv",
+  header = TRUE,
+  infer_schema = TRUE
+)
+
+sdf_schema(zones)
+```
+
+
+```{r}
+# Unir los datos de viajes con los datos de zonas
+df_with_zones <- df2 %>%
+  left_join(zones, by = c("PULocationID" = "LocationID"))
+```
+
+
+```{r}
+# Ahora disponemos de una nueva característica, "Zone", que podemos mostrar
+df_with_zones %>%
+  select(Zone, trip_distance, duration_min, total_amount) %>%
+  head(10) %>%
+  collect()
+```
+
+
+
